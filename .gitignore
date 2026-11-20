@@ -1,0 +1,16 @@
+# Entorno virtual de Python
+.venv/
+
+# Variables de entorno y credenciales
+.env
+.env.*
+
+# Permitir la plnatilla de configuracion de variables de entorno
+!.env.example
+
+# Cahce de Python
+__pycache__/
+*.pyc
+
+# Datos descargados o generados por la aplicacion
+data/
