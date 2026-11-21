@@ -84,3 +84,24 @@ Las credenciales nunca deben incluirse en el repositorio.
 - [ ] Orquestación con Airflow.
 - [ ] Despliegue con Docker Compose.
 - [ ] Visualización en Power BI.
+
+## Estructura del proyecto
+
+```text
+gridpulse-energy-data-platform/
+├── src/
+│   └── ingestion/
+│       └── eia_extractor.py
+├── scripts/
+│   ├── exploration/
+│   └── legacy/
+├── .env.example
+├── .gitignore
+└── README.md
+```
+
+- `src/`: código fuente principal del proyecto.
+- `scripts/exploration/`: scripts de exploración, conexión y auditoría de datos.
+- `scripts/legacy/`: versiones anteriores de los scripts de extracción.
+- `.env.example`: plantilla de configuración sin credenciales.
+- `.gitignore`: reglas de exclusión del control de versiones.
