@@ -5,10 +5,10 @@
 .env
 .env.*
 
-# Permitir la plnatilla de configuracion de variables de entorno
+# Permitir la plantilla de configuracion de variables de entorno
 !.env.example
 
-# Cahce de Python
+# Cache de Python
 __pycache__/
 *.pyc
 
