@@ -1,4 +1,3 @@
-
 import argparse
 import gzip
 import json
@@ -23,17 +22,28 @@ from urllib3.util.retry import Retry
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
-load_dotenv(BASE_DIR / ".env")
-
-EIA_API_URL = os.getenv("EIA_API_URL")
-EIA_API_KEY = os.getenv("EIA_API_KEY")
-
 HISTORICAL_DIR = BASE_DIR / "data" / "raw" / "eia" / "historical"
 INCREMENTAL_DIR = BASE_DIR / "data" / "raw" / "eia" / "incremental"
 
 PAGE_SIZE = 5000
 INDICADORES = {"D", "DF", "NG", "TI"}
 FORMATO_HORA = "%Y-%m-%dT%H"
+
+
+def cargar_configuracion() -> tuple[str, str]:
+    """Cargar y comprobar la configuración de EIA."""
+
+    load_dotenv(BASE_DIR / ".env")
+
+    api_url = os.getenv("EIA_API_URL")
+    api_key = os.getenv("EIA_API_KEY")
+
+    if not api_url or not api_key:
+        raise ValueError(
+            "Falta EIA_API_URL o EIA_API_KEY en .env"
+        )
+
+    return api_url, api_key
 
 
 # ==================================================
@@ -60,9 +70,144 @@ def crear_sesion():
     return session
 
 
+def construir_parametros(
+    api_key: str,
+    fecha_inicio: str,
+    fecha_fin: str,
+    page_size: int = PAGE_SIZE,
+    offset: int = 0,
+) -> dict[str, str | int]:
+    """Construir los parámetros de consulta para la API EIA."""
+
+    return {
+        "api_key": api_key,
+        "frequency": "hourly",
+        "data[0]": "value",
+        "start": fecha_inicio,
+        "end": fecha_fin,
+        "length": page_size,
+        "offset": offset,
+        "sort[0][column]": "period",
+        "sort[0][direction]": "asc",
+        "sort[1][column]": "respondent",
+        "sort[1][direction]": "asc",
+        "sort[2][column]": "type",
+        "sort[2][direction]": "asc",
+    }
+
+
 # ==================================================
 # 3. EXTRAER, VALIDAR Y GUARDAR UN PERÍODO
 # ==================================================
+
+def consultar_api(
+    session: requests.Session,
+    api_url: str,
+    params: dict[str, str | int],
+) -> requests.Response:
+    """Consultar la API y comprobar el estado HTTP."""
+
+    response = session.get(
+        api_url,
+        params=params,
+        timeout=(10, 60),
+    )
+
+    response.raise_for_status()
+
+    return response
+
+
+def verificar_archivo(
+    ruta: Path,
+    registros_esperados: int,
+) -> None:
+    """Verificar la integridad y cantidad de registros."""
+
+    filas_guardadas = 0
+
+    with gzip.open(ruta, "rt", encoding="utf-8") as archivo:
+        for linea in archivo:
+            json.loads(linea)
+            filas_guardadas += 1
+
+    if filas_guardadas != registros_esperados:
+        raise RuntimeError(
+            "El archivo guardado tiene una cantidad incorrecta."
+        )
+
+
+def generar_metadata(
+    nombre: str,
+    fecha_inicio: str,
+    fecha_fin: str,
+    total_descargados: int,
+    paginas: int,
+    regiones: set,
+    horas_esperadas: int,
+    horas: set,
+    indicadores: Counter,
+    unidades: Counter,
+    valores_nulos: int,
+    negativos: Counter,
+    duracion: float,
+) -> dict:
+    """Generar los metadatos de una extracción."""
+
+    return {
+        "archivo": nombre,
+        "fecha_inicio": fecha_inicio,
+        "fecha_fin": fecha_fin,
+        "registros": total_descargados,
+        "paginas": paginas,
+        "regiones": len(regiones),
+        "horas_esperadas": horas_esperadas,
+        "horas_encontradas": len(horas),
+        "indicadores": dict(indicadores),
+        "unidades": dict(unidades),
+        "valores_nulos": valores_nulos,
+        "valores_negativos": dict(negativos),
+        "claves_duplicadas": 0,
+        "duracion_segundos": round(duracion, 2),
+    }
+
+
+def validar_registro(
+    registro,
+    clave,
+    claves,
+    fecha_inicio: str,
+    fecha_fin: str,
+) -> float | None:
+    """Validar un registro recibido de EIA."""
+
+    if clave in claves:
+        raise RuntimeError(f"Registro duplicado: {clave}")
+
+    if registro["type"] not in INDICADORES:
+        raise ValueError(f"Indicador inesperado: {clave}")
+
+    if registro.get("value-units") != "megawatthours":
+        raise ValueError(f"Unidad inesperada: {clave}")
+
+    if not fecha_inicio <= registro["period"] <= fecha_fin:
+        raise ValueError(f"Registro fuera del período: {clave}")
+
+    valor_original = registro.get("value")
+
+    if valor_original is None:
+        return None
+
+    try:
+        valor = float(valor_original)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Valor no numérico: {clave}") from error
+
+    if not math.isfinite(valor):
+        raise ValueError(f"Valor no finito: {clave}")
+
+    return valor
+
 
 def extraer_datos(
     session,
@@ -108,24 +253,14 @@ def extraer_datos(
         (fin_dt - inicio_dt).total_seconds() // 3600
     ) + 1
 
-    # Parámetros de consulta
-    params = {
-        "api_key": EIA_API_KEY,
-        "frequency": "hourly",
-        "data[0]": "value",
-        "start": fecha_inicio,
-        "end": fecha_fin,
-        "length": PAGE_SIZE,
-        "offset": 0,
+    api_url, api_key = cargar_configuracion()
 
-        # Ordenamiento para la paginación
-        "sort[0][column]": "period",
-        "sort[0][direction]": "asc",
-        "sort[1][column]": "respondent",
-        "sort[1][direction]": "asc",
-        "sort[2][column]": "type",
-        "sort[2][direction]": "asc",
-    }
+    # Parámetros de consulta
+    params = construir_parametros(
+        api_key=api_key,
+        fecha_inicio=fecha_inicio,
+        fecha_fin=fecha_fin,
+    )
 
     # Contadores y estructuras de validación
     total_descargados = 0
@@ -160,13 +295,11 @@ def extraer_datos(
 
             while True:
 
-                response = session.get(
-                    EIA_API_URL,
-                    params=params,
-                    timeout=(10, 60),
+                response = consultar_api(
+                    session,
+                    api_url,
+                    params,
                 )
-
-                response.raise_for_status()
 
                 respuesta = response.json()["response"]
 
@@ -200,62 +333,20 @@ def extraer_datos(
                         registro["type"],
                     )
 
-                    if clave in claves:
-                        raise RuntimeError(
-                            f"Registro duplicado: {clave}"
-                        )
+                    valor = validar_registro(
+                        registro,
+                        clave,
+                        claves,
+                        fecha_inicio,
+                        fecha_fin,
+                    )
 
-                    # Validar indicador
-                    if registro["type"] not in INDICADORES:
-                        raise ValueError(
-                            f"Indicador inesperado: {clave}"
-                        )
-
-                    # Validar unidad
                     unidad = registro.get("value-units")
 
-                    if unidad != "megawatthours":
-                        raise ValueError(
-                            f"Unidad inesperada: {clave}"
-                        )
-
-                    # Validar período
-                    if not (
-                        fecha_inicio
-                        <= registro["period"]
-                        <= fecha_fin
-                    ):
-                        raise ValueError(
-                            f"Registro fuera del período: {clave}"
-                        )
-
-                    # ==================================
-                    # TRATAMIENTO DE VALORES NULOS
-                    # ==================================
-
-                    valor_original = registro.get("value")
-
-                    if valor_original is None:
-                        # Conservar el nulo en raw
+                    if valor is None:
                         valores_nulos += 1
-
-                    else:
-                        try:
-                            valor = float(valor_original)
-
-                        except (TypeError, ValueError) as error:
-                            raise ValueError(
-                                f"Valor no numérico: {clave}"
-                            ) from error
-
-                        if not math.isfinite(valor):
-                            raise ValueError(
-                                f"Valor no finito: {clave}"
-                            )
-
-                        # Los negativos se conservan
-                        if valor < 0:
-                            negativos[registro["type"]] += 1
+                    elif valor < 0:
+                        negativos[registro["type"]] += 1
 
                     # ==================================
                     # ACTUALIZAR CONTADORES
@@ -303,22 +394,10 @@ def extraer_datos(
                 "La cantidad descargada no coincide con EIA."
             )
 
-        filas_guardadas = 0
-
-        with gzip.open(
+        verificar_archivo(
             archivo_temporal,
-            "rt",
-            encoding="utf-8"
-        ) as archivo:
-
-            for linea in archivo:
-                json.loads(linea)
-                filas_guardadas += 1
-
-        if filas_guardadas != total_descargados:
-            raise RuntimeError(
-                "El archivo guardado tiene una cantidad incorrecta."
-            )
+            total_descargados,
+        )
 
         # ==========================================
         # 6. GENERAR METADATOS
@@ -326,22 +405,21 @@ def extraer_datos(
 
         duracion = time.perf_counter() - tiempo_inicio
 
-        metadata = {
-            "archivo": nombre,
-            "fecha_inicio": fecha_inicio,
-            "fecha_fin": fecha_fin,
-            "registros": total_descargados,
-            "paginas": paginas,
-            "regiones": len(regiones),
-            "horas_esperadas": horas_esperadas,
-            "horas_encontradas": len(horas),
-            "indicadores": dict(indicadores),
-            "unidades": dict(unidades),
-            "valores_nulos": valores_nulos,
-            "valores_negativos": dict(negativos),
-            "claves_duplicadas": 0,
-            "duracion_segundos": round(duracion, 2),
-        }
+        metadata = generar_metadata(
+            nombre,
+            fecha_inicio,
+            fecha_fin,
+            total_descargados,
+            paginas,
+            regiones,
+            horas_esperadas,
+            horas,
+            indicadores,
+            unidades,
+            valores_nulos,
+            negativos,
+            duracion,
+        )
 
         metadata_temporal.write_text(
             json.dumps(
@@ -385,12 +463,22 @@ def extraer_datos(
 # 8. MODO HISTÓRICO
 # ==================================================
 
-def descargar_historico(session):
-    """Descargar los meses históricos pendientes."""
+def descargar_historico(
+    session,
+    mes_inicio: str = "2024-11",
+    mes_fin: str = "2026-10",
+) -> None:
+    """Descargar los meses históricos del período indicado."""
 
-    year, month = 2024, 12
+    inicio_dt = datetime.strptime(mes_inicio, "%Y-%m")
+    fin_dt = datetime.strptime(mes_fin, "%Y-%m")
 
-    while (year, month) <= (2026, 10):
+    if fin_dt < inicio_dt:
+        raise ValueError("El mes final es anterior al inicial.")
+
+    year, month = inicio_dt.year, inicio_dt.month
+
+    while (year, month) <= (fin_dt.year, fin_dt.month):
 
         ultimo_dia = monthrange(year, month)[1]
 
@@ -419,8 +507,15 @@ def descargar_historico(session):
 # 9. MODO INCREMENTAL
 # ==================================================
 
-def descargar_incremental(session, fin_texto=None):
-    """Descargar una ventana de 72 horas UTC."""
+def descargar_incremental(
+    session,
+    fin_texto: str | None = None,
+    horas: int = 72,
+) -> None:
+    """Descargar una ventana configurable de horas UTC."""
+
+    if horas <= 0:
+        raise ValueError("La ventana debe ser mayor a cero.")
 
     if fin_texto:
         fin = datetime.strptime(
@@ -437,7 +532,7 @@ def descargar_incremental(session, fin_texto=None):
             microsecond=0,
         ) - timedelta(hours=1)
 
-    inicio = fin - timedelta(hours=71)
+    inicio = fin - timedelta(hours=horas - 1)
 
     inicio_texto = inicio.strftime(FORMATO_HORA)
     fin_texto = fin.strftime(FORMATO_HORA)
@@ -479,22 +574,42 @@ def main():
         help="Hora final UTC: YYYY-MM-DDTHH",
     )
 
+    parser.add_argument(
+        "--start-month",
+        default="2024-11",
+        help="Mes inicial histórico: YYYY-MM",
+    )
+
+    parser.add_argument(
+        "--end-month",
+        default="2026-10",
+        help="Mes final histórico: YYYY-MM",
+    )
+
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=72,
+        help="Cantidad de horas de extracción incremental",
+    )
+
     args = parser.parse_args()
 
-    if not EIA_API_URL or not EIA_API_KEY:
-        raise ValueError(
-            "Falta EIA_API_URL o EIA_API_KEY en .env"
-        )
+    cargar_configuracion()
 
     with crear_sesion() as session:
 
         if args.mode == "historical":
-            descargar_historico(session)
-
+            descargar_historico(
+                session,
+                args.start_month,
+                args.end_month,
+            )
         else:
             descargar_incremental(
                 session,
                 args.end,
+                args.hours,
             )
 
     print("\nProceso finalizado correctamente.")
