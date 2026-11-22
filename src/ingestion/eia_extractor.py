@@ -107,15 +107,32 @@ def consultar_api(
 ) -> requests.Response:
     """Consultar la API y comprobar el estado HTTP."""
 
-    response = session.get(
-        api_url,
-        params=params,
-        timeout=(10, 60),
-    )
+    try:
+        response = session.get(
+            api_url,
+            params=params,
+            timeout=(10, 60),
+        )
 
-    response.raise_for_status()
+        response.raise_for_status()
 
-    return response
+        return response
+
+    except requests.exceptions.Timeout:
+        raise RuntimeError(
+            "Se agotó el tiempo de espera de la API EIA."
+        ) from None
+
+    except requests.exceptions.HTTPError as error:
+        codigo = error.response.status_code
+        raise RuntimeError(
+            f"Error HTTP {codigo} en la API EIA."
+        ) from None
+
+    except requests.exceptions.RequestException:
+        raise RuntimeError(
+            "Error de comunicación con la API EIA."
+        ) from None
 
 
 def verificar_archivo(
