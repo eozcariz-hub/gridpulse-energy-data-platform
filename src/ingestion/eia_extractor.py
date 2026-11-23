@@ -6,7 +6,7 @@ import os
 import time
 
 from calendar import monthrange
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,6 +14,7 @@ import requests
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from src.quality.eia_continuity import detectar_horas_faltantes_por_serie
 
 
 # ==================================================
@@ -50,7 +51,7 @@ def cargar_configuracion() -> tuple[str, str]:
 # 2. CONFIGURAR CONEXIÓN HTTP
 # ==================================================
 
-def crear_sesion():
+def crear_sesion() -> requests.Session:
     """Crear una sesión HTTP con reintentos automáticos."""
 
     retry = Retry(
@@ -189,13 +190,15 @@ def generar_metadata(
     }
 
 
+
 def validar_registro(
-    registro,
-    clave,
-    claves,
+    registro: dict[str, str | None],
+    clave: tuple[str, str, str],
+    claves: set[tuple[str, str, str]],
     fecha_inicio: str,
     fecha_fin: str,
 ) -> float | None:
+
     """Validar un registro recibido de EIA."""
 
     if clave in claves:
@@ -210,7 +213,11 @@ def validar_registro(
     if not fecha_inicio <= registro["period"] <= fecha_fin:
         raise ValueError(f"Registro fuera del período: {clave}")
 
-    valor_original = registro.get("value")
+    if "value" not in registro:
+        raise ValueError("Falta el campo value")
+
+    valor_original = registro["value"]
+
 
     if valor_original is None:
         return None
@@ -223,7 +230,12 @@ def validar_registro(
     if not math.isfinite(valor):
         raise ValueError(f"Valor no finito: {clave}")
 
+
+    if registro["type"] == "D" and valor < 0:
+        raise ValueError(f"Demanda negativa: {clave}")
+
     return valor
+
 
 
 def extraer_datos(
@@ -286,6 +298,7 @@ def extraer_datos(
 
     claves = set()
     horas = set()
+    horas_por_serie = defaultdict(set)
     regiones = set()
 
     indicadores = Counter()
@@ -371,6 +384,9 @@ def extraer_datos(
 
                     claves.add(clave)
                     horas.add(registro["period"])
+                    horas_por_serie[
+                        (registro["respondent"], registro["type"])
+                    ].add(registro["period"])
                     regiones.add(registro["respondent"])
 
                     indicadores[registro["type"]] += 1
@@ -437,7 +453,28 @@ def extraer_datos(
             negativos,
             duracion,
         )
+         # Calcular continuidad horaria
+        faltantes = detectar_horas_faltantes_por_serie(
+                        horas_por_serie,
+            fecha_inicio,
+            fecha_fin,
+        )
 
+        metadata["series_evaluadas"] = len(horas_por_serie)
+        metadata["series_incompletas"] = len(faltantes)
+        metadata["horas_faltantes_por_serie"] = sum(
+            len(horas) for horas in faltantes.values()
+        )
+
+        metadata["detalle_series_incompletas"] = [
+            {
+                "region": region,
+                "indicador": indicador,
+                "horas_faltantes": horas_ausentes,
+            }
+            for (region, indicador), horas_ausentes
+            in sorted(faltantes.items())
+        ]
         metadata_temporal.write_text(
             json.dumps(
                 metadata,
@@ -481,7 +518,7 @@ def extraer_datos(
 # ==================================================
 
 def descargar_historico(
-    session,
+    session: requests.Session,
     mes_inicio: str = "2024-11",
     mes_fin: str = "2026-10",
 ) -> None:
@@ -525,7 +562,7 @@ def descargar_historico(
 # ==================================================
 
 def descargar_incremental(
-    session,
+    session: requests.Session,
     fin_texto: str | None = None,
     horas: int = 72,
 ) -> None:
@@ -572,7 +609,7 @@ def descargar_incremental(
 # 10. EJECUCIÓN PRINCIPAL
 # ==================================================
 
-def main():
+def main() -> None:
     """Ejecutar el extractor según el modo solicitado."""
 
     parser = argparse.ArgumentParser(
