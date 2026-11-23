@@ -210,7 +210,11 @@ def validar_registro(
     if not fecha_inicio <= registro["period"] <= fecha_fin:
         raise ValueError(f"Registro fuera del período: {clave}")
 
-    valor_original = registro.get("value")
+    if "value" not in registro:
+        raise ValueError("Falta el campo value")
+
+    valor_original = registro["value"]
+
 
     if valor_original is None:
         return None
@@ -223,7 +227,12 @@ def validar_registro(
     if not math.isfinite(valor):
         raise ValueError(f"Valor no finito: {clave}")
 
+
+    if registro["type"] == "D" and valor < 0:
+        raise ValueError(f"Demanda negativa: {clave}")
+
     return valor
+
 
 
 def extraer_datos(
