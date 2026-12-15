@@ -231,7 +231,7 @@ def transfer_period(
         transfer_id = str(uuid4())
 
     with get_redshift_connection() as rs_conn:
-        ransfer_id = register_transfer(
+        transfer_id = register_transfer(
             rs_conn,
             load_type,
             start_period,
