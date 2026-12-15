@@ -1,3 +1,24 @@
+
+x-airflow-common: &airflow-common
+  image: gridpulse-airflow:3.4.0
+  build: &airflow-build
+    context: .
+    dockerfile: Dockerfile
+  pull_policy: build
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-postgres:5432/${AIRFLOW_DB_NAME}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:16
@@ -10,6 +31,7 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./sql/postgresql:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
@@ -32,6 +54,107 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  airflow-postgres:
+    image: postgres:16
+    container_name: gridpulse-airflow-postgres
+    environment:
+      POSTGRES_DB: ${AIRFLOW_DB_NAME}
+      POSTGRES_USER: ${AIRFLOW_DB_USER}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER} -d ${AIRFLOW_DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  airflow-init:
+    image: gridpulse-airflow:3.4.0
+    build: *airflow-build
+    pull_policy: build
+    container_name: gridpulse-airflow-init
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-postgres:5432/${AIRFLOW_DB_NAME}
+    depends_on:
+      airflow-postgres:
+        condition: service_healthy
+    command: ["db", "migrate"]
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: gridpulse-airflow-apiserver
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Definir AIRFLOW_JWT_SECRET}
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "admin:admin"
+    command: ["api-server"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - airflow_api_data:/opt/airflow
+      - airflow_logs:/opt/airflow/logs
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: gridpulse-airflow-scheduler
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Definir AIRFLOW_JWT_SECRET}
+      PYTHONPATH: /opt/gridpulse
+
+      # EIA API configuration
+      EIA_API_KEY: ${EIA_API_KEY}
+      EIA_API_URL: ${EIA_API_URL}
+
+      # PostgreSQL GridPulse configuration
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: ${POSTGRES_PORT}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+      # Amazon Redshift configuration
+      REDSHIFT_HOST: ${REDSHIFT_HOST}
+      REDSHIFT_PORT: ${REDSHIFT_PORT}
+      REDSHIFT_DB: ${REDSHIFT_DB}
+      REDSHIFT_USER: ${REDSHIFT_USER}
+      REDSHIFT_PASSWORD: ${REDSHIFT_PASSWORD}
+      REDSHIFT_SCHEMA: ${REDSHIFT_SCHEMA}
+
+      # Redshift retry configuration
+      REDSHIFT_MAX_ATTEMPTS: ${REDSHIFT_MAX_ATTEMPTS}
+      REDSHIFT_RETRY_DELAY: ${REDSHIFT_RETRY_DELAY}
+      REDSHIFT_RETRY_BACKOFF: ${REDSHIFT_RETRY_BACKOFF}
+
+    command: ["scheduler"]
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./src:/opt/gridpulse/src:ro
+      - ./sql:/opt/gridpulse/sql:ro
+      - ./data:/opt/gridpulse/data
+      - airflow_logs:/opt/airflow/logs
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: gridpulse-airflow-dag-processor
+    environment:
+      <<: *airflow-common-env
+      PYTHONPATH: /opt/gridpulse
+    command: ["dag-processor"]
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./src:/opt/gridpulse/src:ro
+      - ./sql:/opt/gridpulse/sql:ro
+      - ./data:/opt/gridpulse/data
+      - airflow_logs:/opt/airflow/logs
+
 volumes:
   postgres_data:
   pgadmin_data:
+  airflow_postgres_data:
+  airflow_api_data:
+  airflow_logs:

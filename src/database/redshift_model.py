@@ -392,6 +392,40 @@ def print_model_summary(
     print("-" * 50)
 
 
+def initialize_redshift() -> None:
+    """Initialize Redshift staging and audit tables."""
+
+    conn = get_redshift_connection()
+
+    try:
+        conn.autocommit = False
+
+        with conn.cursor() as cursor:
+            execute_sql_script(
+                cursor,
+                "01_create_stg_eia_measurements.sql",
+            )
+            execute_sql_script(
+                cursor,
+                "02_create_transfer_batches.sql",
+            )
+
+        conn.commit()
+
+        print("Redshift initialized successfully.")
+
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            print("ERROR - Rollback could not be confirmed.")
+
+        raise
+
+    finally:
+        conn.close()
+
+
 def update_dimensional_model() -> None:
     """Update dimensions, facts and data marts transactionally."""
 
