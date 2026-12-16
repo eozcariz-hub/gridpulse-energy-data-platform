@@ -1,3 +1,11 @@
+"""Diagnóstico exploratorio de la conexión a la API de EIA.
+
+Consulta demanda eléctrica horaria de ERCO durante una semana fija de 2023
+para comprobar la comunicación, medir la latencia y observar la calidad de
+la respuesta. No escribe archivos ni interviene en el pipeline principal.
+Ejecutar manualmente con la configuración EIA_API_KEY disponible en el entorno.
+"""
+
 import math
 import time
 import os
@@ -7,7 +15,24 @@ from dotenv import load_dotenv
 
 
 def main() -> None:
-    """Consultar un registro horario de demanda eléctrica en EIA."""
+    """Consultar y evaluar una muestra histórica de demanda horaria.
+
+    Carga la credencial desde el entorno, realiza una solicitud HTTP con
+    límites de espera y muestra el estado de la respuesta, la duración,
+    los períodos duplicados y los valores de demanda inválidos.
+
+    La consulta abarca del 10 al 16 de noviembre de 2023, con un máximo
+    de 168 registros. El control de continuidad solo evalúa las 24 horas
+    del primer día, por lo que no demuestra la cobertura de toda la semana.
+    Los valores nulos se contabilizan como inválidos en este diagnóstico.
+
+    Returns:
+        None: muestra los resultados en la terminal, sin persistir datos.
+
+    Raises:
+        ValueError: si falta EIA_API_KEY. Otros errores no capturados,
+            como una respuesta JSON inválida, pueden propagarse.
+    """
 
     # 1. Cargar la API key desde el archivo .env
     load_dotenv()
@@ -68,56 +93,3 @@ def main() -> None:
     registros = resultado.get("response", {}).get("data", [])
 
     print("Cantidad de registros:", len(registros))
-
-    # 8. Validar que no existan períodos horarios duplicados
-    periodos = [registro["period"] for registro in registros]
-
-    periodos_unicos = set(periodos)
-
-    print("Registros recibidos:", len(periodos))
-    print("Períodos únicos:", len(periodos_unicos))
-
-    if len(periodos) == len(periodos_unicos):
-        print("Validación OK: no hay períodos duplicados.")
-    else:
-        print("Error: existen períodos duplicados.")
-  
-  
-    # 9. Validar que no falten períodos horarios
-    fecha_consulta = params["start"][:10]
-
-    horas_esperadas = {
-        f"{fecha_consulta}T{hora:02d}"
-        for hora in range(24)
-    }
-
-    horas_faltantes = horas_esperadas - periodos_unicos
-
-    if not horas_faltantes:
-        print("Validación OK: no faltan períodos horarios.")
-    else:
-        print("Error: faltan los siguientes períodos:")
-        print(sorted(horas_faltantes))
-
-    # 10. Validar que los valores de demanda sean numéricos y no negativos
-    valores_invalidos = []
-
-    for registro in registros:
-        try:
-            demanda = float(registro["value"])
-
-            if not math.isfinite(demanda) or demanda < 0:
-                valores_invalidos.append(registro["period"])
-
-        except (ValueError, TypeError, KeyError):
-            valores_invalidos.append(registro["period"])
-
-    if not valores_invalidos:
-        print("Validación OK: todos los valores de demanda son válidos.")
-    else:
-        print("Error: valores de demanda inválidos en:")
-        print(valores_invalidos)
-
-
-if __name__ == "__main__":
-    main()

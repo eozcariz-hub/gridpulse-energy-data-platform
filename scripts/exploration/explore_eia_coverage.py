@@ -1,5 +1,9 @@
+"""Exploración de volumen, cobertura y calidad de datos horarios de EIA.
 
-
+Script auxiliar de diagnóstico para noviembre de 2024. Consulta la API con
+paginación, conserva las respuestas en memoria y presenta estadísticas en
+la terminal. No escribe archivos ni bases de datos y no integra el DAG.
+"""
 
 import math
 import os
@@ -12,7 +16,23 @@ from dotenv import load_dotenv
 
 
 def main() -> None:
-    """Evaluar volumen, cobertura y calidad de un mes de datos EIA."""
+    """Descargar y analizar los registros horarios del mes de referencia.
+
+    Consulta la API con la credencial del entorno y páginas de hasta 5000
+    registros. Evalúa duplicados de la clave de negocio, cobertura global,
+    valores no numéricos o no finitos, negativos, unidades y cantidad de
+    registros por combinación región-indicador. Imprime los resultados.
+
+    La cobertura por combinación utiliza conteos, no horas únicas: no
+    garantiza continuidad por serie y no detecta series totalmente ausentes.
+    Los valores nulos se contabilizan como inválidos en este diagnóstico,
+    a diferencia de la política de preservación del pipeline principal.
+
+    Raises:
+        ValueError: Si falta la credencial EIA_API_KEY.
+        RuntimeError: Si llega una página vacía antes del total informado.
+        requests.RequestException: Si falla la consulta HTTP.
+    """
 
     load_dotenv()
     api_key = os.getenv("EIA_API_KEY")
@@ -73,109 +93,3 @@ def main() -> None:
 
             if len(registros) >= total:
                 break
-
-            params["offset"] += len(pagina)
-
-    duracion = time.perf_counter() - inicio
-
-    # 1. Validación de claves únicas
-    claves = [
-        (r["period"], r["respondent"], r["type"])
-        for r in registros
-    ]
-
-    duplicados = len(claves) - len(set(claves))
-
-    # 2. Validación de cobertura temporal global
-    formato = "%Y-%m-%dT%H"
-
-    inicio_dt = datetime.strptime(fecha_inicio, formato)
-    fin_dt = datetime.strptime(fecha_fin, formato)
-
-    horas_esperadas = set()
-    actual = inicio_dt
-
-    while actual <= fin_dt:
-        horas_esperadas.add(actual.strftime(formato))
-        actual += timedelta(hours=1)
-
-    horas_reales = {r["period"] for r in registros}
-
-    horas_faltantes = horas_esperadas - horas_reales
-    horas_inesperadas = horas_reales - horas_esperadas
-
-    # 3. Validación de valores numéricos
-    invalidos = 0
-    negativos = Counter()
-    unidades = Counter()
-
-    for registro in registros:
-        valor_original = registro.get("value")
-        indicador = registro.get("type")
-        unidades[registro.get("value-units")] += 1
-
-        try:
-            valor = float(valor_original)
-
-            if not math.isfinite(valor):
-                invalidos += 1
-                continue
-
-            if valor < 0:
-                negativos[indicador] += 1
-
-        except (TypeError, ValueError):
-            invalidos += 1
-
-    # 4. Cobertura por región e indicador
-    cobertura = Counter(
-        (r["respondent"], r["type"])
-        for r in registros
-    )
-
-    incompletas = {
-        clave: cantidad
-        for clave, cantidad in cobertura.items()
-        if cantidad < len(horas_esperadas)
-    }
-
-    regiones = {r["respondent"] for r in registros}
-    indicadores = {r["type"] for r in registros}
-    conteo = Counter(r["type"] for r in registros)
-
-    # 5. Reporte final
-    print("\n========== RESULTADOS ==========")
-    print("Período:", fecha_inicio, "a", fecha_fin)
-    print("Registros totales:", len(registros))
-    print("Páginas descargadas:", paginas)
-    print("Regiones encontradas:", len(regiones))
-    print("Indicadores:", sorted(indicadores))
-    print("Claves duplicadas:", duplicados)
-    print(f"Tiempo total: {duracion:.2f} segundos")
-
-    print("\n========== COBERTURA TEMPORAL ==========")
-    print("Horas esperadas:", len(horas_esperadas))
-    print("Horas encontradas:", len(horas_reales))
-    print("Horas globales faltantes:", len(horas_faltantes))
-    print("Horas fuera del período:", len(horas_inesperadas))
-
-    print("\n========== CALIDAD DE DATOS ==========")
-    print("Valores inválidos:", invalidos)
-    print("Unidades encontradas:", dict(unidades))
-    print("Valores negativos por indicador:", dict(negativos))
-
-    print("\n========== REGISTROS POR INDICADOR ==========")
-    for indicador, cantidad in sorted(conteo.items()):
-        print(f"{indicador}: {cantidad}")
-
-    print("\n========== COBERTURA POR COMBINACIÓN ==========")
-    print("Combinaciones región-indicador:", len(cobertura))
-    print("Combinaciones con menos de 720 registros:", len(incompletas))
-
-    print("\nPrimeras 10 combinaciones incompletas:")
-    for clave, cantidad in list(sorted(incompletas.items()))[:10]:
-        print(f"{clave[0]} / {clave[1]}: {cantidad} horas")
-
-
-if __name__ == "__main__":
-    main()

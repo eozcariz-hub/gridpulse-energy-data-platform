@@ -1,5 +1,17 @@
--- GridPulse - Incremental hourly fact table
--- Execute within a transaction after quality checks.
+-- GridPulse - Carga incremental de la tabla de hechos horaria.
+-- Propósito: consolidar las mediciones de Staging en el esquema estrella,
+-- manteniendo una fila por hora UTC, versión regional e indicador.
+-- Ejecutar dentro de la transacción del modelo, después de validar Staging
+-- y dimensiones. Los controles posteriores verifican la integridad del resultado.
+-- Se consulta todo Staging para detectar diferencias, pero se modifican
+-- únicamente los hechos nuevos o aquellos cuyo valor o versión regional cambia.
+
+-- 1. Resolver las claves dimensionales de las mediciones esperadas.
+-- La hora y el indicador se vinculan por sus claves de negocio.
+-- Para la región SCD2 se selecciona la versión válida en la hora de medición,
+-- con inicio inclusivo y fin exclusivo. Un fin nulo indica vigencia abierta.
+-- Se conserva region_code para comparar la identidad lógica de la medición
+-- aunque cambie su clave sustituta regional.
 
 CREATE TEMP TABLE #fact_expected AS
 SELECT
@@ -18,7 +30,13 @@ JOIN dim_region AS r
 JOIN dim_metric AS m
     ON s.metric_code = m.metric_code;
 
--- Identify new and modified measurements
+-- 2. Identificar el delta de mediciones nuevas o modificadas.
+-- La comparación utiliza hora, código regional e indicador, de modo que
+-- un cambio de versión SCD2 se detecte como cambio del mismo hecho lógico.
+-- Se incluye una medición si aún no existe, cambia region_id o cambia el valor.
+-- Las comparaciones explícitas con NULL detectan también transiciones
+-- entre un valor conocido y un valor nulo, sin confundir NULL con cero.
+-- Los registros sin diferencias quedan fuera del delta.
 CREATE TEMP TABLE #fact_delta AS
 SELECT
     e.time_id,
@@ -42,7 +60,10 @@ WHERE f.time_id IS NULL
     OR (e.value_mwh IS NULL AND f.value_mwh IS NOT NULL)
     OR (e.value_mwh IS NOT NULL AND f.value_mwh IS NULL);
 
--- Remove obsolete SCD2 references
+-- 3. Eliminar referencias obsoletas a versiones regionales SCD2.
+-- Si la clave regional asignada a una medición cambió, se elimina la fila
+-- asociada a la versión anterior antes de consolidar la nueva clave.
+-- Esto evita conservar dos hechos para la misma medición lógica.
 DELETE FROM fact_energy_hourly
 USING #fact_delta AS d
 WHERE fact_energy_hourly.time_id = d.time_id
@@ -50,7 +71,11 @@ WHERE fact_energy_hourly.time_id = d.time_id
     AND fact_energy_hourly.metric_id = d.metric_id
     AND d.old_region_id <> d.region_id;
 
--- Insert or update changed measurements
+-- 4. Consolidar únicamente el delta mediante MERGE.
+-- La coincidencia se establece sobre la clave dimensional compuesta.
+-- Si existe el hecho, se actualiza su valor. Si no existe, se inserta.
+-- Una reejecución con datos y dimensiones sin cambios deja el delta vacío
+-- y no modifica las mediciones existentes.
 MERGE INTO fact_energy_hourly
 USING #fact_delta AS d
 ON fact_energy_hourly.time_id = d.time_id
@@ -62,5 +87,6 @@ WHEN NOT MATCHED THEN
     INSERT (time_id, region_id, metric_id, value_mwh)
     VALUES (d.time_id, d.region_id, d.metric_id, d.value_mwh);
 
+-- 5. Eliminar las tablas temporales de trabajo de esta ejecución.
 DROP TABLE #fact_delta;
 DROP TABLE #fact_expected;

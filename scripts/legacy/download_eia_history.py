@@ -1,4 +1,11 @@
 
+# GridPulse - Extractor histórico Legacy.
+# Primera implementación de la extracción de datos EIA.
+# Descarga y valida los registros de noviembre de 2024.
+# Conservado como antecedente del desarrollo del proyecto.
+# Sustituido por src/ingestion/eia_extractor.py.
+# No forma parte del pipeline principal ni del DAG de Airflow.
+# Su ejecución puede sobrescribir archivos Raw existentes.
 
 import gzip
 import json
