@@ -1,8 +1,22 @@
--- GridPulse - Incremental region dimension (SCD Type 2)
--- Execute after quality checks, within a transaction.
+-- GridPulse - Carga incremental de la dimensión regional (SCD Tipo 2).
+-- Propósito: conservar el historial de nombres de cada región sin modificar
+-- los atributos descriptivos de las versiones históricas.
+-- Granularidad: una fila por versión de region_code.
+-- Vigencia: intervalo [valid_from, valid_to), con fin exclusivo.
+-- Una versión vigente tiene valid_to NULL e is_current TRUE.
+-- Se ejecuta después de validate_source y dentro de la transacción
+-- coordinada por update_dimensional_model. Los conflictos históricos
+-- detectados por los controles requieren un reprocesamiento controlado.
+-- El script no elimina versiones históricas ni reconstruye la dimensión.
 
+-- 1. Identificar las nuevas versiones y materializarlas en una tabla temporal.
+-- La tabla temporal permite reutilizar los mismos cambios al cerrar e insertar
+-- versiones, sin recalcularlos después de modificar dim_region.
 CREATE TEMP TABLE #region_changes AS
 WITH observations AS (
+    -- Eliminar repeticiones del mismo nombre regional en una misma hora,
+    -- independientemente del indicador. Para regiones existentes se consideran
+    -- solo observaciones posteriores al inicio de la versión vigente.
     SELECT DISTINCT
         s.region_code,
         s.region_name,
@@ -16,6 +30,9 @@ WITH observations AS (
         OR s.period_utc > r.valid_from
 ),
 changes AS (
+    -- LAG recupera el nombre de la observación anterior de la misma región.
+    -- El orden temporal permite detectar cambios sucesivos, incluso retornos
+    -- a un nombre utilizado anteriormente.
     SELECT *,
         LAG(region_name) OVER (
             PARTITION BY region_code
@@ -24,6 +41,9 @@ changes AS (
     FROM observations
 ),
 versions AS (
+    -- Crear una versión cuando aparece una región nueva o cambia su nombre.
+    -- COALESCE usa el nombre registrado si no existe una observación previa.
+    -- La primera hora observada del cambio define el inicio de vigencia.
     SELECT
         region_code,
         region_name,
@@ -36,13 +56,17 @@ SELECT
     region_code,
     region_name,
     valid_from,
+    -- LEAD obtiene el inicio de la siguiente versión como fin de la actual.
+    -- La última versión de cada región queda sin fecha de finalización.
     LEAD(valid_from) OVER (
         PARTITION BY region_code
         ORDER BY valid_from
     ) AS valid_to
 FROM versions;
 
--- Close previous versions
+-- 2. Cerrar la versión previamente vigente de cada región con cambios.
+-- El primer cambio detectado establece su fin exclusivo de vigencia.
+-- No se modifican el nombre ni la clave sustituta de las versiones cerradas.
 UPDATE dim_region
 SET
     valid_to = c.first_change,
@@ -55,7 +79,10 @@ FROM (
 WHERE dim_region.region_code = c.region_code
     AND dim_region.is_current = TRUE;
 
--- Insert new versions
+-- 3. Insertar las nuevas versiones con sus intervalos de vigencia.
+-- Redshift genera region_id mediante IDENTITY. Solo la última versión
+-- de cada región se marca como vigente, al tener valid_to NULL.
+-- Si no se detectan cambios, no se cierran ni insertan versiones.
 INSERT INTO dim_region (
     region_code,
     region_name,
@@ -71,4 +98,6 @@ SELECT
     valid_to IS NULL
 FROM #region_changes;
 
+-- 4. Liberar la tabla temporal. Los controles posteriores verifican claves,
+-- una única versión vigente, continuidad de intervalos y mapeos dimensionales.
 DROP TABLE #region_changes;

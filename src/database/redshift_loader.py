@@ -1,4 +1,17 @@
-"""Transfer EIA measurements from PostgreSQL to Redshift."""
+"""Transferencia de mediciones EIA desde PostgreSQL hacia Amazon Redshift.
+
+Lee las mediciones consolidadas por intervalo temporal mediante un cursor
+del lado del servidor y las inserta por lotes en una tabla temporal de
+Redshift. Clasifica los registros por clave de negocio (hora UTC, región e
+indicador) y aplica MERGE únicamente a los nuevos o modificados.
+
+Cada período tiene una auditoría identificada por UUID. El estado SUCCESS
+y las modificaciones del Staging se confirman en la misma transacción.
+Ante errores de conexión seleccionados, se intenta reconciliar la auditoría
+antes de decidir si corresponde repetir la transferencia. Los períodos
+históricos se procesan por mes y los incrementales en ventanas de 72 horas.
+El modelado dimensional se realiza en otro módulo.
+"""
 
 from collections.abc import Iterator
 from datetime import datetime, timedelta
@@ -17,6 +30,7 @@ from src.database.redshift_connection import (
 )
 from uuid import uuid4
 
+# Máximo de filas por lote de lectura e inserción, no por transacción.
 BATCH_SIZE = 2500
 
 
@@ -25,7 +39,24 @@ def read_measurements(
     start_period: datetime,
     end_period: datetime,
 ) -> Iterator[list[tuple]]:
-    """Read PostgreSQL measurements in batches."""
+    """Lee las mediciones de PostgreSQL en lotes sin recuperar todo el período de una vez.
+
+    Utiliza un cursor del lado del servidor y fetchmany(BATCH_SIZE) para limitar
+    la cantidad de filas entregadas a Python en cada lote. La consulta emplea
+    un intervalo semiabierto [inicio, fin) y ordena por la clave de negocio.
+    Los once campos seleccionados incluyen el identificador de carga de origen.
+
+    Args:
+        conn: Conexión activa a la base operacional PostgreSQL.
+        start_period: Inicio inclusivo del período a transferir.
+        end_period: Fin exclusivo del período a transferir.
+
+    Yields:
+        Lista de tuplas de mediciones, de hasta 2.500 filas por lote.
+
+    Raises:
+        Las excepciones de consulta o conexión se propagan al llamador.
+    """
 
     query = """
         SELECT
@@ -61,7 +92,17 @@ def read_measurements(
 def create_temp_table(
     conn: redshift_connector.Connection,
 ) -> None:
-    """Create a temporary staging table in Redshift."""
+    """Crea una tabla temporal con la estructura del Staging de Redshift.
+
+    La tabla pertenece a la sesión de transferencia y recibe las mediciones
+    antes de compararlas con el destino definitivo. No modifica el Staging.
+
+    Args:
+        conn: Conexión activa a Redshift utilizada por la transferencia.
+
+    Raises:
+        Las excepciones de ejecución SQL se propagan al llamador.
+    """
 
     with conn.cursor() as cursor:
         cursor.execute("""
@@ -75,11 +116,27 @@ def insert_batch(
     conn: redshift_connector.Connection,
     rows: list[tuple],
 ) -> int:
-    """Insert a batch into the Redshift temporary table."""
+    """Inserta un lote de mediciones en la tabla temporal de Redshift.
+
+    Construye una sentencia INSERT de múltiples filas, con once parámetros
+    por fila. Los valores se envían por separado mediante parámetros, en lugar
+    de interpolar los datos directamente en SQL. No confirma la transacción.
+
+    Args:
+        conn: Conexión de Redshift que contiene la tabla temporal.
+        rows: Tuplas de mediciones en el orden devuelto por read_measurements.
+
+    Returns:
+        Número de filas del lote enviado; cero si el lote está vacío.
+
+    Raises:
+        Las excepciones de inserción o conexión se propagan al llamador.
+    """
 
     if not rows:
         return 0
 
+    # Generar marcadores SQL; los valores reales viajan como parámetros.
     placeholders = "(" + ", ".join(["%s"] * 11) + ")"
     values = ", ".join([placeholders] * len(rows))
 
@@ -112,7 +169,24 @@ def insert_batch(
 def classify_measurements(
     conn: redshift_connector.Connection,
 ) -> dict[str, int]:
-    """Classify measurements before merging into Redshift."""
+    """Clasifica las mediciones recibidas antes de ejecutar el MERGE.
+
+    Compara la tabla temporal con el Staging mediante la clave de negocio.
+    Una medición se clasifica como INSERTED si no existe en el destino,
+    UPDATED si cambia el valor, nombre regional, nombre del indicador o unidad,
+    y UNCHANGED si esos atributos permanecen iguales. La comparación de valores
+    contempla explícitamente los cambios hacia o desde NULL. Los cambios
+    exclusivos de metadatos no generan actualizaciones.
+
+    Args:
+        conn: Conexión a Redshift que contiene las mediciones temporales.
+
+    Returns:
+        Diccionario con cantidades de registros nuevos, modificados y sin cambios.
+
+    Raises:
+        Las excepciones de ejecución SQL se propagan al llamador.
+    """
 
     with conn.cursor() as cursor:
         cursor.execute("""
@@ -162,7 +236,21 @@ def classify_measurements(
 def merge_measurements(
     conn: redshift_connector.Connection,
 ) -> None:
-    """Merge new and changed measurements into Redshift."""
+    """Consolida las mediciones nuevas y modificadas en el Staging de Redshift.
+
+    Excluye primero las filas UNCHANGED de la tabla temporal clasificada.
+    MERGE actualiza las claves existentes e inserta las que no existen.
+    Los registros sin cambios conservan sus metadatos; los modificados reciben
+    los metadatos consolidados en PostgreSQL. La prioridad entre cargas
+    históricas e incrementales se resuelve previamente en PostgreSQL.
+    Esta función no realiza COMMIT ni elimina mediciones del Staging.
+
+    Args:
+        conn: Conexión con la tabla temporal creada por classify_measurements.
+
+    Raises:
+        Las excepciones de ejecución SQL se propagan al llamador.
+    """
 
     with conn.cursor() as cursor:
         cursor.execute("""
@@ -224,7 +312,31 @@ def transfer_period(
     load_type: str,
     transfer_id: str | None = None,
 ) -> dict[str, int | str]:
-    """Transfer and audit a complete period in Redshift."""
+    """Transfiere un período completo y registra su resultado de forma transaccional.
+
+    Registra primero la auditoría RUNNING y la confirma independientemente.
+    Lee PostgreSQL por lotes, carga la tabla temporal de Redshift y clasifica
+    las mediciones. Verifica que las tres categorías sumen los registros leídos.
+    El MERGE y la auditoría SUCCESS se confirman en un mismo COMMIT.
+    Si falla el procesamiento, intenta hacer ROLLBACK y registrar FAILED;
+    si tampoco puede guardar la auditoría, añade una nota a la excepción original.
+
+    Args:
+        start_period: Inicio inclusivo del intervalo.
+        end_period: Fin exclusivo del intervalo.
+        load_type: Tipo de transferencia, historical o incremental.
+        transfer_id: UUID del intento; se genera uno si no se proporciona.
+
+    Returns:
+        Identificador de transferencia y cantidades leídas, insertadas,
+        actualizadas y sin cambios.
+
+    Raises:
+        RuntimeError: Si no coinciden las cantidades clasificadas y leídas
+            o falla la actualización de auditoría.
+        ValueError: Si el tipo de carga o período no son válidos.
+        Las demás excepciones de conexión y procesamiento se propagan.
+    """
 
     records_read = 0
     if transfer_id is None:
@@ -263,6 +375,7 @@ def transfer_period(
                     "Transfer record count mismatch."
                 )
 
+            # MERGE y auditoría SUCCESS deben confirmarse juntos.
             merge_measurements(rs_conn)
 
             complete_transfer(
@@ -278,6 +391,7 @@ def transfer_period(
 
         except Exception as error:
             try:
+                # Revertir primero los cambios pendientes antes de auditar FAILED.
                 rs_conn.rollback()
                 fail_transfer(rs_conn, transfer_id, error)
                 rs_conn.commit()
@@ -297,7 +411,26 @@ def register_transfer(
     end_period: datetime,
     transfer_id: str | None = None,
 ) -> str:
-    """Register the beginning of a Redshift transfer."""
+    """Registra y confirma el inicio de un intento de transferencia.
+
+    Valida el intervalo y el tipo de carga. Inserta un registro RUNNING con un
+    UUID en transfer_batches y ejecuta COMMIT para que el inicio quede registrado
+    antes de procesar las mediciones.
+
+    Args:
+        conn: Conexión activa a Redshift.
+        load_type: Tipo de transferencia, historical o incremental.
+        start_period: Inicio inclusivo del intervalo.
+        end_period: Fin exclusivo del intervalo.
+        transfer_id: UUID opcional; si es None, se genera uno nuevo.
+
+    Returns:
+        Identificador del intento registrado.
+
+    Raises:
+        ValueError: Si el tipo de carga no está permitido o el período es inválido.
+        Las excepciones de inserción y COMMIT se propagan al llamador.
+    """
 
     if load_type not in ("historical", "incremental"):
         raise ValueError("Invalid load type.")
@@ -338,7 +471,21 @@ def complete_transfer(
     transfer_id: str,
     results: dict[str, int],
 ) -> None:
-    """Mark a Redshift transfer as successful."""
+    """Actualiza la auditoría de un intento exitoso.
+
+    Registra la fecha de finalización, las cantidades procesadas y el estado
+    SUCCESS solo si el intento está en RUNNING. No confirma por separado:
+    el llamador debe confirmar la auditoría junto con el MERGE de mediciones.
+
+    Args:
+        conn: Conexión a Redshift de la transacción en curso.
+        transfer_id: Identificador del intento.
+        results: Cantidades leídas, insertadas, actualizadas y sin cambios.
+
+    Raises:
+        RuntimeError: Si la actualización no afecta exactamente una fila.
+        Las excepciones de ejecución SQL se propagan al llamador.
+    """
 
     with conn.cursor() as cursor:
         cursor.paramstyle = "format"
@@ -374,7 +521,22 @@ def fail_transfer(
     transfer_id: str,
     error: Exception,
 ) -> None:
-    """Mark a Redshift transfer as failed."""
+    """Marca como FAILED un intento de transferencia que estaba en RUNNING.
+
+    Registra únicamente el nombre del tipo de excepción, sin guardar el mensaje
+    completo que podría contener detalles de conexión. No ejecuta COMMIT;
+    la confirmación corresponde al llamador después de revertir los cambios
+    no confirmados, o durante la reconciliación de auditoría.
+
+    Args:
+        conn: Conexión activa a Redshift.
+        transfer_id: Identificador del intento fallido.
+        error: Excepción que originó el fallo.
+
+    Raises:
+        RuntimeError: Si la actualización no afecta exactamente una fila.
+        Las excepciones de ejecución SQL se propagan al llamador.
+    """
 
     error_message = type(error).__name__
 
@@ -404,7 +566,27 @@ def transfer_historical(
     start_period: datetime,
     end_period: datetime,
 ) -> list[dict[str, int | str]]:
-    """Transfer historical measurements month by month."""
+    """Transfiere un intervalo histórico dividido en meses calendario.
+
+    Exige límites mensuales a las 00:00:00 del primer día. Recorre los meses
+    hasta el extremo final exclusivo, utilizando transfer_with_retry para cada
+    mes. Las transferencias se confirman de manera independiente, por lo que
+    un fallo posterior no revierte los meses ya confirmados. El llamador debe
+    proporcionar fechas coherentes con la convención UTC del proyecto.
+
+    Args:
+        start_period: Primer mes incluido, desde su primer día a medianoche.
+        end_period: Primer mes excluido, desde su primer día a medianoche.
+
+    Returns:
+        Lista de resultados de las transferencias mensuales completadas.
+
+    Raises:
+        ValueError: Si el intervalo está invertido, vacío o no tiene límites
+            mensuales válidos.
+        Las excepciones no recuperadas de transferencia se propagan y detienen
+        el recorrido.
+    """
 
     if start_period >= end_period:
         raise ValueError("Invalid historical period.")
@@ -455,7 +637,20 @@ def transfer_historical(
 
 
 def get_retry_config() -> tuple[int, float, float]:
-    """Read and validate Redshift retry configuration."""
+    """Lee y valida la política de reintentos desde las variables de entorno.
+
+    La cantidad máxima representa intentos totales, incluida la primera
+    transferencia. La demora es la espera inicial antes de repetir y el
+    factor backoff multiplica esa demora en las siguientes repeticiones.
+    No se aceptan valores no finitos, demoras negativas ni factores menores a uno.
+
+    Returns:
+        Tupla (máximo de intentos, demora inicial en segundos, factor backoff).
+
+    Raises:
+        KeyError: Si falta alguna variable de entorno requerida.
+        ValueError: Si un valor no es numérico o no cumple las restricciones.
+    """
 
     load_dotenv(PROJECT_ROOT / ".env")
 
@@ -479,7 +674,25 @@ def recover_transfer_audit(
     transfer_id: str,
     error: Exception,
 ) -> str:
-    """Recover audit status after a terminated transfer attempt."""
+    """Reconcilia el estado de un intento mediante una nueva conexión.
+
+    Exige un único registro para el UUID indicado. Si el estado continúa en
+    RUNNING, lo marca FAILED y confirma esa actualización. Si ya estaba en
+    SUCCESS o FAILED, conserva su estado. Esta función se usa tras un error
+    capturado, no como una recuperación automática general al iniciar el proceso.
+
+    Args:
+        transfer_id: Identificador del intento que se debe reconciliar.
+        error: Excepción original utilizada para registrar un posible fallo.
+
+    Returns:
+        Estado final observado o actualizado: SUCCESS o FAILED.
+
+    Raises:
+        RuntimeError: Si no existe exactamente una auditoría válida, el estado
+            es inesperado o no se puede registrar el fallo.
+        Las excepciones de conexión y consulta se propagan al llamador.
+    """
 
     with get_redshift_connection() as conn:
         with conn.cursor() as cursor:
@@ -512,7 +725,19 @@ def recover_transfer_audit(
 
 
 def is_retryable_connection_error(error: Exception) -> bool:
-    """Identify potentially transient connection errors."""
+    """Determina si una excepción pertenece a los tipos de conexión reintentables.
+
+    Solo reconoce ConnectionError, TimeoutError, SSLEOFError y
+    SSLZeroReturnError (incluidas sus subclases). No considera automáticamente
+    recuperables todos los errores de Redshift ni garantiza que una desconexión
+    pueda recuperarse.
+
+    Args:
+        error: Excepción capturada durante un intento de transferencia.
+
+    Returns:
+        True si coincide con alguno de los tipos seleccionados; False en otro caso.
+    """
 
     return isinstance(
         error,
@@ -529,7 +754,24 @@ def read_transfer_audit(
     conn: redshift_connector.Connection,
     transfer_id: str,
 ) -> dict[str, int | str] | None:
-    """Read the audit record of a Redshift transfer."""
+    """Consulta el estado y los conteos registrados para un intento de transferencia.
+
+    La consulta permite distinguir un intento sin auditoría, una transferencia
+    confirmada y una transferencia pendiente o fallida antes de reintentar.
+
+    Args:
+        conn: Conexión activa a Redshift.
+        transfer_id: UUID del intento que se desea consultar.
+
+    Returns:
+        Diccionario con identificador, estado y conteos de auditoría, o None si
+        no existe un registro para ese UUID. Los conteos reflejan lo almacenado
+        en la auditoría y pueden ser nulos antes de completar la transferencia.
+
+    Raises:
+        RuntimeError: Si existe más de una auditoría para el mismo UUID.
+        Las excepciones de consulta se propagan al llamador.
+    """
 
     with conn.cursor() as cursor:
         cursor.paramstyle = "format"
@@ -568,7 +810,32 @@ def transfer_with_retry(
     end_period: datetime,
     load_type: str,
 ) -> dict[str, int | str]:
-    """Transfer a period with controlled connection retries."""
+    """Ejecuta la transferencia con reintentos y reconciliación de auditoría.
+
+    Genera un UUID distinto para cada intento. Ante un error de conexión
+    seleccionado, espera la demora configurada si quedan intentos disponibles
+    y consulta la auditoría mediante una nueva conexión. Si el intento quedó
+    RUNNING, intenta marcarlo FAILED y vuelve a consultar su estado. Si encuentra
+    SUCCESS, recupera los conteos confirmados sin repetir la transferencia.
+    Si no hay auditoría o está FAILED, puede iniciar otro intento cuando quedan
+    intentos disponibles. La demora aumenta según el factor backoff.
+    Si la auditoría no puede reconciliarse, detiene el proceso, incluso antes
+    de alcanzar el máximo. Los errores no reintentables se propagan directamente.
+
+    Args:
+        start_period: Inicio inclusivo del período.
+        end_period: Fin exclusivo del período.
+        load_type: Tipo de transferencia, historical o incremental.
+
+    Returns:
+        Identificador y conteos de una transferencia exitosa, obtenidos del
+        procesamiento directo o de una auditoría SUCCESS ya confirmada.
+
+    Raises:
+        Las excepciones no reintentables, las que agotan los intentos disponibles
+        y las que no permiten reconciliar la auditoría se propagan al llamador.
+        ValueError o KeyError: Si la política de reintentos no es válida.
+    """
 
     max_attempts, delay, backoff = get_retry_config()
 
@@ -613,6 +880,7 @@ def transfer_with_retry(
                     if audit is None:
                         raise RuntimeError("Audit record disappeared.")
 
+                    # Si el COMMIT ya ocurrió, recuperar su resultado sin repetirlo.
                     if audit["status"] == "SUCCESS":
                         audit.pop("status")
                         return audit
@@ -630,6 +898,7 @@ def transfer_with_retry(
             if attempt == max_attempts:
                 raise
 
+            # Aumentar la espera de la siguiente repetición.
             delay *= backoff
 
     raise RuntimeError("Retry loop ended unexpectedly.")
@@ -638,7 +907,24 @@ def transfer_with_retry(
 def transfer_incremental(
     end_period: datetime,
 ) -> dict[str, int | str]:
-    """Transfer a 72-hour incremental window to Redshift."""
+    """Transfiere una ventana incremental de 72 horas desde PostgreSQL.
+
+    Recibe el extremo final exclusivo del intervalo, exige desplazamiento UTC
+    cero y alineación a la hora exacta. Calcula el inicio restando 72 horas y
+    utiliza el mecanismo de transferencia con reintentos. No calcula la ventana
+    según la hora actual: el llamador, por ejemplo Airflow, determina su límite.
+
+    Args:
+        end_period: Fecha y hora UTC exacta del fin exclusivo del intervalo.
+
+    Returns:
+        Identificador y conteos de la transferencia incremental exitosa.
+
+    Raises:
+        ValueError: Si el extremo final no tiene desplazamiento UTC cero o no
+            está alineado a una hora exacta.
+        Las excepciones de transferencia no recuperadas se propagan al llamador.
+    """
 
     if end_period.utcoffset() != timedelta(0):
         raise ValueError("Expected UTC datetime.")

@@ -1,4 +1,12 @@
-"""Execute the GridPulse dimensional model in Amazon Redshift."""
+"""Coordina las transformaciones analíticas de GridPulse en Amazon Redshift.
+
+Este módulo inicializa las tablas de Staging y auditoría y ejecuta el
+modelo dimensional mediante scripts SQL versionados. Organiza las cargas
+incrementales de dimensiones (SCD2 regional, SCD1 de indicadores y
+calendario UTC), hechos y Data Marts. Aplica controles de calidad antes
+y después de cada etapa y gestiona las transacciones de Redshift.
+Las transformaciones se ejecutan en el motor analítico, no en Python.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +20,7 @@ from src.database.redshift_connection import get_redshift_connection
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SQL_DIR = PROJECT_ROOT / "sql" / "redshift"
 
+# Scripts de creación de estructuras dimensionales, en orden de dependencia.
 DDL_SCRIPTS = (
     "03_create_dim_region.sql",
     "04_create_dim_metric.sql",
@@ -19,6 +28,7 @@ DDL_SCRIPTS = (
     "06_create_fact_energy_hourly.sql",
 )
 
+# Primero dimensiones, luego hechos: las claves deben existir antes de referenciarlas.
 LOAD_SCRIPTS = (
     "07_load_dim_region.sql",
     "08_load_dim_metric.sql",
@@ -26,6 +36,7 @@ LOAD_SCRIPTS = (
     "10_load_fact_energy_hourly.sql",
 )
 
+# Vistas SQL de consumo analítico creadas después de validar los hechos.
 MART_SCRIPTS = (
     "11_create_mart_energy_daily.sql",
     "12_create_mart_forecast_accuracy.sql",
@@ -36,7 +47,22 @@ def execute_sql_script(
     cursor: redshift_connector.Cursor,
     filename: str,
 ) -> None:
-    """Execute the statements of a project SQL script."""
+    """Ejecuta las sentencias de un script SQL versionado del proyecto.
+
+    Lee el archivo desde SQL_DIR en UTF-8 y ejecuta las sentencias no
+    vacías separadas por punto y coma, en su orden original. El cursor
+    pertenece a la transacción del llamador: esta función no confirma
+    cambios. El separador simple es adecuado para los scripts actuales;
+    no constituye un analizador SQL general.
+
+    Args:
+        cursor: Cursor activo de Redshift.
+        filename: Nombre del archivo SQL dentro de SQL_DIR.
+
+    Raises:
+        OSError: Si el archivo no puede leerse.
+        Exception: Propaga los errores de ejecución SQL del conector.
+    """
 
     sql = (SQL_DIR / filename).read_text(encoding="utf-8")
 
@@ -51,7 +77,20 @@ def run_quality_checks(
     cursor: redshift_connector.Cursor,
     checks: dict[str, str],
 ) -> None:
-    """Execute quality checks and stop on detected errors."""
+    """Ejecuta controles SQL que deben devolver cero inconsistencias.
+
+    Cada consulta devuelve un conteo escalar de errores. Si el valor
+    es distinto de cero, interrumpe el proceso antes de confirmar la
+    transacción. Registra en el log cada control satisfactorio.
+
+    Args:
+        cursor: Cursor de la transacción activa.
+        checks: Diccionario de nombres de controles y consultas SQL.
+
+    Raises:
+        ValueError: Si un control detecta inconsistencias.
+        Exception: Propaga errores de ejecución de las consultas.
+    """
 
     for name, query in checks.items():
         cursor.execute(query)
@@ -66,7 +105,22 @@ def run_quality_checks(
 def validate_source(
     cursor: redshift_connector.Cursor,
 ) -> None:
-    """Validate staging data before dimensional transformations."""
+    """Verifica cinco condiciones del Staging antes de actualizar dimensiones.
+
+    Controla duplicados por hora, región e indicador; nombres regionales
+    y de indicadores contradictorios en una misma hora; unidades válidas;
+    y conflictos con el historial regional SCD Tipo 2. Las observaciones
+    anteriores a la primera vigencia de una región existente o incompatibles
+    con versiones cerradas o con el inicio de la versión vigente requieren
+    tratamiento controlado. Los cambios posteriores en la versión vigente
+    pueden procesarse como nuevas versiones.
+
+    Args:
+        cursor: Cursor de Redshift con las estructuras dimensionales creadas.
+
+    Raises:
+        ValueError: Si alguno de los cinco controles detecta errores.
+    """
 
     checks = {
         "Duplicate staging records": """
@@ -133,7 +187,21 @@ def validate_source(
 def validate_dimensions(
     cursor: redshift_connector.Cursor,
 ) -> None:
-    """Validate dimensions before loading the fact table."""
+    """Verifica diez condiciones de calidad de las dimensiones.
+
+    Comprueba la unicidad de claves regionales y de indicadores, una sola
+    versión regional vigente, validez y continuidad de períodos SCD2,
+    unicidad de códigos de indicador y de claves y horas del calendario,
+    y continuidad horaria del calendario. Finalmente exige una única
+    correspondencia dimensional por medición, con nombre regional coherente
+    con su vigencia. El calendario completo no implica mediciones completas.
+
+    Args:
+        cursor: Cursor de Redshift después de actualizar las dimensiones.
+
+    Raises:
+        ValueError: Si se detectan inconsistencias dimensionales.
+    """
 
     checks = {
         "Duplicate region keys": """
@@ -254,7 +322,20 @@ def validate_dimensions(
 def validate_model(
     cursor: redshift_connector.Cursor,
 ) -> None:
-    """Validate the dimensional model after loading."""
+    """Comprueba cuatro condiciones de integridad del modelo dimensional.
+
+    Contrasta la cantidad de filas entre Staging y hechos, la unicidad
+    de la clave dimensional compuesta, la ausencia de hechos huérfanos
+    y la correspondencia de claves y valores, incluidos los nulos, con
+    el Staging. Utiliza la versión regional válida para cada hora.
+    Se ejecuta después de validar las correspondencias dimensionales.
+
+    Args:
+        cursor: Cursor de Redshift después de actualizar los hechos.
+
+    Raises:
+        ValueError: Si existen diferencias o violaciones de integridad.
+    """
 
     checks = {
         "Staging and fact count difference": """
@@ -325,7 +406,19 @@ def validate_model(
 def validate_marts(
     cursor: redshift_connector.Cursor,
 ) -> None:
-    """Validate data mart coverage against staging measurements."""
+    """Verifica dos controles de cobertura de las vistas analíticas.
+
+    Compara las horas de demanda no nula del mart energético con Staging
+    y las horas comparadas del mart de pronóstico con los pares D/DF no
+    nulos por hora y región. Son controles de cobertura, no una prueba
+    exhaustiva de cada fórmula o valor agregado de las vistas.
+
+    Args:
+        cursor: Cursor de Redshift con los Data Marts creados.
+
+    Raises:
+        ValueError: Si los conteos de cobertura no coinciden.
+    """
 
     checks = {
         "Daily energy mart demand coverage": """
@@ -370,7 +463,15 @@ def validate_marts(
 def print_model_summary(
     cursor: redshift_connector.Cursor,
 ) -> None:
-    """Display the final dimensional model record counts."""
+    """Muestra los conteos de dimensiones, hechos y Data Marts.
+
+    Consulta seis objetos del modelo y registra sus cantidades en el log
+    para facilitar el seguimiento de la ejecución. No modifica datos ni
+    reemplaza los controles de calidad ejecutados previamente.
+
+    Args:
+        cursor: Cursor activo de Redshift.
+    """
 
     tables = (
         "dim_region",
@@ -393,7 +494,17 @@ def print_model_summary(
 
 
 def initialize_redshift() -> None:
-    """Initialize Redshift staging and audit tables."""
+    """Inicializa las tablas de entrada y auditoría en Redshift.
+
+    Ejecuta los scripts 01 y 02 dentro del esquema previamente configurado.
+    Sus instrucciones CREATE TABLE IF NOT EXISTS permiten reutilizar las
+    tablas existentes. Confirma la transacción al completar ambos scripts;
+    ante un error intenta revertirla, propaga la excepción y cierra la
+    conexión. No crea el esquema externo ni realiza la carga dimensional.
+
+    Raises:
+        Exception: Propaga errores de conexión, lectura o ejecución SQL.
+    """
 
     conn = get_redshift_connection()
 
@@ -427,7 +538,25 @@ def initialize_redshift() -> None:
 
 
 def update_dimensional_model() -> None:
-    """Update dimensions, facts and data marts transactionally."""
+    """Actualiza el esquema estrella y los Data Marts en una transacción.
+
+    Ejecuta ocho etapas: creación de estructuras, validación del Staging,
+    actualización de dimensiones, validación dimensional, actualización
+    de hechos, validación del modelo, creación de vistas y validación de
+    cobertura. Los scripts 03 a 12 realizan las transformaciones SQL
+    dentro de Redshift (ELT). Los 21 controles se agrupan en 5 de origen,
+    10 dimensionales, 4 del modelo y 2 de cobertura de Data Marts.
+
+    Confirma los cambios solamente tras completar las etapas y el resumen.
+    Ante un error intenta ejecutar rollback y propaga la excepción para
+    que el llamador, incluido Airflow, pueda registrar el fallo. Cierra
+    la conexión al finalizar. Si el rollback falla, informa que no pudo
+    confirmarse; no garantiza una reversión en ese caso.
+
+    Raises:
+        ValueError: Si algún control de calidad detecta inconsistencias.
+        Exception: Propaga otros errores de conexión o ejecución SQL.
+    """
 
     print("Starting GridPulse dimensional model update...")
 
