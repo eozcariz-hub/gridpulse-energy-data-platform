@@ -4,7 +4,7 @@ GridPulse es una plataforma de ingeniería de datos orientada al procesamiento y
 
 La plataforma integra extracción desde una API temporal, almacenamiento de datos en archivos, persistencia operacional y modelado analítico. El pipeline incremental se ejecuta mediante Apache Airflow, con auditoría, controles de calidad e idempotencia.
 
-**Estado al 16 de diciembre de 2026:** pipeline incremental implementado y validado de punta a punta en el entorno existente, mediante ejecuciones manuales y programadas. Los cambios de orquestación y despliegue se integraron en `main` mediante el [Pull Request #8](https://github.com/eozcariz-hub/gridpulse-energy-data-platform/pull/8), con integración continua aprobada. La auditoría del 16/12 verificó los resultados de ambos motores, el modelo dimensional y las pruebas automatizadas. La regresión posterior a la revisión de documentación aprobó las 75 pruebas y una nueva ejecución manual del DAG v4 completó las seis tareas en dos minutos, todas en su primer intento. La publicación de los cambios finales y el video de demostración quedan pendientes.
+**Estado al 16 de diciembre de 2026:** pipeline incremental implementado y validado de punta a punta en el entorno existente, mediante ejecuciones manuales y programadas. Los cambios de orquestación y despliegue se integraron en `main` mediante el [Pull Request #8](https://github.com/eozcariz-hub/gridpulse-energy-data-platform/pull/8), con integración continua aprobada. La auditoría del 16/12 verificó los resultados de ambos motores, el modelo dimensional y las pruebas automatizadas. La regresión posterior a la revisión de documentación aprobó las 75 pruebas y una nueva ejecución manual del DAG v4 completó las seis tareas en dos minutos, todas en su primer intento. El enlace al video de demostración se incluye en la sección 15.
 
 | Evidencia | Resultado verificado |
 | --- | ---: |
@@ -889,6 +889,6 @@ Fuera del alcance actual: Amazon S3, visualización mediante herramientas de Bus
 
 ## 15. Video de demostración y defensa
 
-El video documentará el despliegue, la ejecución del DAG, la llegada de los datos al Data Warehouse y las decisiones de diseño.
+El video documenta el despliegue, la ejecución del DAG, la llegada de los datos al Data Warehouse y las decisiones de diseño.
 
-**Enlace:** pendiente de incorporar una vez grabado y publicado.
+**Enlace:** [Video de defensa de GridPulse — Google Drive](https://drive.google.com/file/d/1kOSCgdlYOvCpljY1_mrPztJtidjsMp0I/view?usp=drive_link).
